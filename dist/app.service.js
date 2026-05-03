@@ -44,13 +44,15 @@ exports.AppService = void 0;
 const common_1 = require("@nestjs/common");
 const child_process_1 = require("child_process");
 const os = __importStar(require("os"));
+const fs = __importStar(require("fs"));
+const path = __importStar(require("path"));
 const argv = process.argv.slice(2);
 const arg = (k, d) => {
     const i = argv.indexOf(`--${k}`);
     return i !== -1 ? argv[i + 1] : d;
 };
-const WIDTH = +arg('width', '1920');
-const HEIGHT = +arg('height', '1080');
+const WIDTH = +arg('width', '1280');
+const HEIGHT = +arg('height', '720');
 const FPS = +arg('fps', '15');
 const QUALITY = +arg('quality', '50');
 let cameraSettings = {
@@ -65,6 +67,27 @@ let cameraSettings = {
 };
 let AppService = AppService_1 = class AppService {
     logger = new common_1.Logger(AppService_1.name);
+    cameraProc = null;
+    motionProc = null;
+    recordingProc = null;
+    clients = new Set();
+    lastMotionFrame = null;
+    isRecording = false;
+    stopRecordingTimeout = null;
+    buffer = Buffer.alloc(0);
+    onModuleInit() {
+        this.ensureRecordingsDir();
+        this.startCamera();
+    }
+    onModuleDestroy() {
+        this.stopCamera();
+    }
+    ensureRecordingsDir() {
+        const dir = path.join(process.cwd(), 'recordings');
+        if (!fs.existsSync(dir)) {
+            fs.mkdirSync(dir, { recursive: true });
+        }
+    }
     cors() {
         return {
             'Access-Control-Allow-Origin': '*',
@@ -112,23 +135,13 @@ let AppService = AppService_1 = class AppService {
         }
         return data;
     }
-    getCameraStream(req, res) {
+    startCamera() {
         const CAM_CMD = this.detectCmd();
         if (!CAM_CMD) {
-            this.logger.warn('❌ No camera command found. Sending 503.');
-            res.writeHead(503, this.cors());
-            res.end('Camera command (rpicam-vid / libcamera-vid / ffmpeg) not found on this system.');
+            this.logger.error('❌ No camera command found (rpicam-vid / libcamera-vid / ffmpeg).');
             return;
         }
         this.logger.log(`✅ Starting camera stream using: ${CAM_CMD}`);
-        res.writeHead(200, {
-            ...this.cors(),
-            'Content-Type': 'multipart/x-mixed-replace; boundary=--FRAME',
-            'Cache-Control': 'no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0',
-            'Pragma': 'no-cache',
-            'Expires': '0',
-            'Connection': 'keep-alive',
-        });
         let args = [];
         if (CAM_CMD === 'ffmpeg') {
             const platform = os.platform();
@@ -154,13 +167,9 @@ let AppService = AppService_1 = class AppService {
         }
         else {
             args = [
-                '-t', '0',
-                '--codec', 'mjpeg',
-                '--nopreview',
-                '--width', String(WIDTH),
-                '--height', String(HEIGHT),
-                '--framerate', String(FPS),
-                '--quality', String(QUALITY),
+                '-t', '0', '--codec', 'mjpeg', '--nopreview',
+                '--width', String(WIDTH), '--height', String(HEIGHT),
+                '--framerate', String(FPS), '--quality', String(QUALITY),
                 '--brightness', String(cameraSettings.brightness),
                 '--contrast', String(cameraSettings.contrast),
                 '--saturation', String(cameraSettings.saturation),
@@ -174,30 +183,137 @@ let AppService = AppService_1 = class AppService {
             if (cameraSettings.hflip)
                 args.push('--hflip');
         }
-        const proc = (0, child_process_1.spawn)(CAM_CMD, args);
-        let buf = Buffer.alloc(0);
-        proc.stdout.on('data', (chunk) => {
-            buf = this.parseFrames(chunk, buf, (frame) => {
-                try {
-                    const header = Buffer.from(`--FRAME\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
-                    const footer = Buffer.from('\r\n');
-                    res.write(Buffer.concat([header, frame, footer]));
-                }
-                catch (err) {
-                    this.logger.error('Stream write error', err);
-                    proc.kill();
-                }
+        this.cameraProc = (0, child_process_1.spawn)(CAM_CMD, args);
+        this.initMotionDetection();
+        this.cameraProc.stdout.on('data', (chunk) => {
+            this.buffer = this.parseFrames(chunk, this.buffer, (frame) => {
+                this.broadcastFrame(frame);
             });
         });
-        proc.stderr.on('data', (data) => {
+        this.cameraProc.stderr.on('data', (data) => {
             this.logger.error(`Camera process error: ${data.toString()}`);
         });
-        proc.on('close', (code) => {
-            this.logger.log(`Camera process closed with code ${code}`);
+        this.cameraProc.on('close', (code) => {
+            this.logger.warn(`Camera process closed with code ${code}. Restarting in 5s...`);
+            this.stopCamera();
+            setTimeout(() => this.startCamera(), 5000);
         });
+    }
+    stopCamera() {
+        if (this.cameraProc)
+            this.cameraProc.kill();
+        if (this.motionProc)
+            this.motionProc.kill();
+        this.stopRecording();
+        this.cameraProc = null;
+        this.motionProc = null;
+    }
+    initMotionDetection() {
+        this.motionProc = (0, child_process_1.spawn)('ffmpeg', [
+            '-f', 'mjpeg', '-i', '-',
+            '-vf', 'fps=2,scale=32:24,format=gray',
+            '-f', 'rawvideo', '-'
+        ]);
+        const frameSize = 32 * 24;
+        let motionBuffer = Buffer.alloc(0);
+        this.motionProc.stdout.on('data', (chunk) => {
+            motionBuffer = Buffer.concat([motionBuffer, chunk]);
+            while (motionBuffer.length >= frameSize) {
+                const currentFrame = motionBuffer.slice(0, frameSize);
+                motionBuffer = motionBuffer.slice(frameSize);
+                if (this.lastMotionFrame) {
+                    this.detectMotion(this.lastMotionFrame, currentFrame);
+                }
+                this.lastMotionFrame = currentFrame;
+            }
+        });
+        this.motionProc.on('error', (err) => this.logger.error('Motion process error', err));
+    }
+    detectMotion(prev, curr) {
+        let diff = 0;
+        for (let i = 0; i < prev.length; i++) {
+            if (Math.abs(prev[i] - curr[i]) > 35) {
+                diff++;
+            }
+        }
+        if (diff > 40) {
+            this.handleMotion();
+        }
+    }
+    handleMotion() {
+        if (this.stopRecordingTimeout) {
+            clearTimeout(this.stopRecordingTimeout);
+            this.stopRecordingTimeout = null;
+        }
+        if (!this.isRecording) {
+            this.startRecording();
+        }
+        this.stopRecordingTimeout = setTimeout(() => {
+            this.stopRecording();
+        }, 5000);
+    }
+    startRecording() {
+        if (this.isRecording)
+            return;
+        this.isRecording = true;
+        const filename = path.join(process.cwd(), 'recordings', `motion_${new Date().toISOString().replace(/[:.]/g, '-')}.mp4`);
+        this.logger.log(`🔴 Motion detected! Recording to: ${filename}`);
+        this.recordingProc = (0, child_process_1.spawn)('ffmpeg', [
+            '-f', 'mjpeg', '-r', String(FPS), '-i', '-',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            filename
+        ]);
+        this.recordingProc.on('error', (err) => {
+            this.logger.error('Recording process error', err);
+            this.isRecording = false;
+        });
+    }
+    stopRecording() {
+        if (!this.isRecording)
+            return;
+        this.logger.log('⬜ Motion stopped. Saving recording...');
+        this.isRecording = false;
+        if (this.recordingProc) {
+            this.recordingProc.stdin.end();
+            this.recordingProc = null;
+        }
+    }
+    broadcastFrame(frame) {
+        const header = Buffer.from(`--FRAME\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
+        const footer = Buffer.from('\r\n');
+        const data = Buffer.concat([header, frame, footer]);
+        for (const client of this.clients) {
+            try {
+                client.write(data);
+            }
+            catch (err) {
+                this.clients.delete(client);
+            }
+        }
+        if (this.motionProc && this.motionProc.stdin.writable) {
+            this.motionProc.stdin.write(frame);
+        }
+        if (this.isRecording && this.recordingProc && this.recordingProc.stdin.writable) {
+            this.recordingProc.stdin.write(frame);
+        }
+    }
+    getCameraStream(req, res) {
+        if (!this.cameraProc) {
+            res.writeHead(503, this.cors());
+            res.end('Camera not initialized.');
+            return;
+        }
+        res.writeHead(200, {
+            ...this.cors(),
+            'Content-Type': 'multipart/x-mixed-replace; boundary=--FRAME',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0',
+            'Pragma': 'no-cache',
+            'Expires': '0',
+            'Connection': 'keep-alive',
+        });
+        this.clients.add(res);
         req.on('close', () => {
-            this.logger.log('[MJPEG] Client disconnected');
-            proc.kill();
+            this.clients.delete(res);
         });
     }
 };

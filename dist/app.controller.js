@@ -28,7 +28,6 @@ let AppController = class AppController {
         return this.appService.getHello();
     }
     getCameraStream(req, res) {
-        res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
         return this.appService.getCameraStream(req, res);
     }
 };

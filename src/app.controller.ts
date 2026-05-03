@@ -13,7 +13,6 @@ export class AppController {
 
   @Get('stream.mjpeg')
   getCameraStream(@Req() req: express.Request, @Res() res: express.Response) {
-    res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
     return this.appService.getCameraStream(req, res);
   }
 }
