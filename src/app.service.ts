@@ -8,10 +8,10 @@ const arg = (k: string, d: string) => {
   return i !== -1 ? argv[i + 1] : d;
 };
 
-const WIDTH = +arg('width', '1280');
-const HEIGHT = +arg('height', '720');
-const FPS = +arg('fps', '30');
-const QUALITY = +arg('quality', '85');
+const WIDTH = +arg('width', '1920');
+const HEIGHT = +arg('height', '1080');
+const FPS = +arg('fps', '60');
+const QUALITY = +arg('quality', '95');
 
 let cameraSettings = {
   brightness: 0.0,
@@ -50,18 +50,27 @@ export class AppService {
   }
 
   parseFrames(chunk: Buffer, buf: Buffer, onFrame: (frame: Buffer) => void): Buffer {
-    buf = Buffer.concat([buf, chunk]);
-    let s = -1;
-    for (let i = 0; i < buf.length - 1; i++) {
-      if (buf[i] === 0xff && buf[i + 1] === 0xd8) s = i;
-      if (buf[i] === 0xff && buf[i + 1] === 0xd9 && s !== -1) {
-        onFrame(buf.slice(s, i + 2));
-        buf = buf.slice(i + 2);
-        i = -1;
-        s = -1;
+    let data = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+    const startTag = Buffer.from([0xff, 0xd8]);
+    const endTag = Buffer.from([0xff, 0xd9]);
+
+    let startIndex = data.indexOf(startTag);
+    while (startIndex !== -1) {
+      const endIndex = data.indexOf(endTag, startIndex + 2);
+      if (endIndex !== -1) {
+        onFrame(data.slice(startIndex, endIndex + 2));
+        data = data.slice(endIndex + 2);
+        startIndex = data.indexOf(startTag);
+      } else {
+        break;
       }
     }
-    return buf;
+
+    if (data.length > 5000000) {
+      this.logger.warn('Buffer limit exceeded, clearing to prevent memory leak');
+      data = Buffer.alloc(0);
+    }
+    return data;
   }
 
   getCameraStream(req: Request, res: Response): void {
@@ -79,8 +88,10 @@ export class AppService {
     res.writeHead(200, {
       ...this.cors(),
       'Content-Type': 'multipart/x-mixed-replace; boundary=--FRAME',
-      'Cache-Control': 'no-cache',
-      Connection: 'keep-alive',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0',
+      'Pragma': 'no-cache',
+      'Expires': '0',
+      'Connection': 'keep-alive',
     });
 
     const args = [
@@ -109,11 +120,9 @@ export class AppService {
     proc.stdout.on('data', (chunk) => {
       buf = this.parseFrames(chunk, buf, (frame) => {
         try {
-          res.write(
-            `--FRAME\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`,
-          );
-          res.write(frame);
-          res.write('\r\n');
+          const header = Buffer.from(`--FRAME\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
+          const footer = Buffer.from('\r\n');
+          res.write(Buffer.concat([header, frame, footer]));
         } catch (err) {
           this.logger.error('Stream write error', err);
           proc.kill();
