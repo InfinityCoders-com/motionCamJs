@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { spawn, execSync } from 'child_process';
 import { Request, Response } from 'express';
+import * as os from 'os';
 
 const argv = process.argv.slice(2);
 const arg = (k: string, d: string) => {
@@ -10,8 +11,8 @@ const arg = (k: string, d: string) => {
 
 const WIDTH = +arg('width', '1920');
 const HEIGHT = +arg('height', '1080');
-const FPS = +arg('fps', '60');
-const QUALITY = +arg('quality', '95');
+const FPS = +arg('fps', '15');
+const QUALITY = +arg('quality', '50');
 
 let cameraSettings = {
   brightness: 0.0,
@@ -42,10 +43,15 @@ export class AppService {
   detectCmd() {
     for (const c of ['rpicam-vid', 'libcamera-vid']) {
       try {
-        execSync(`which ${c}`, { stdio: 'ignore' });
+        const cmd = os.platform() === 'win32' ? 'where' : 'which';
+        execSync(`${cmd} ${c}`, { stdio: 'ignore' });
         return c;
       } catch (_) {}
     }
+    try {
+      execSync('ffmpeg -version', { stdio: 'ignore' });
+      return 'ffmpeg';
+    } catch (_) {}
     return null;
   }
 
@@ -79,7 +85,7 @@ export class AppService {
     if (!CAM_CMD) {
       this.logger.warn('❌ No camera command found. Sending 503.');
       res.writeHead(503, this.cors());
-      res.end('Camera command (rpicam-vid / libcamera-vid) not found on this system.');
+      res.end('Camera command (rpicam-vid / libcamera-vid / ffmpeg) not found on this system.');
       return;
     }
 
@@ -94,25 +100,50 @@ export class AppService {
       'Connection': 'keep-alive',
     });
 
-    const args = [
-      '-t', '0',
-      '--codec', 'mjpeg',
-      '--nopreview',
-      '--width', String(WIDTH),
-      '--height', String(HEIGHT),
-      '--framerate', String(FPS),
-      '--quality', String(QUALITY),
-      '--brightness', String(cameraSettings.brightness),
-      '--contrast', String(cameraSettings.contrast),
-      '--saturation', String(cameraSettings.saturation),
-      '--sharpness', String(cameraSettings.sharpness),
-      '--denoise', cameraSettings.denoise,
-      '--exposure', cameraSettings.exposure,
-      '-o', '-',
-    ];
+    let args: string[] = [];
 
-    if (cameraSettings.vflip) args.push('--vflip');
-    if (cameraSettings.hflip) args.push('--hflip');
+    if (CAM_CMD === 'ffmpeg') {
+      const platform = os.platform();
+      let inputArgs: string[] = [];
+
+      if (platform === 'darwin') {
+        inputArgs = ['-f', 'avfoundation', '-pix_fmt', 'uyvy422', '-framerate', '30', '-i', '0'];
+      } else if (platform === 'linux') {
+        inputArgs = ['-f', 'v4l2', '-i', '/dev/video0'];
+      } else if (platform === 'win32') {
+        inputArgs = ['-f', 'dshow', '-i', 'video=Integrated Camera'];
+      }
+
+      args = [
+        '-loglevel', 'error',
+        ...inputArgs,
+        '-vf', `fps=${FPS},scale=${WIDTH}:${HEIGHT}`,
+        '-c:v', 'mjpeg',
+        '-q:v', '3',
+        '-f', 'image2pipe',
+        '-',
+      ];
+    } else {
+      args = [
+        '-t', '0',
+        '--codec', 'mjpeg',
+        '--nopreview',
+        '--width', String(WIDTH),
+        '--height', String(HEIGHT),
+        '--framerate', String(FPS),
+        '--quality', String(QUALITY),
+        '--brightness', String(cameraSettings.brightness),
+        '--contrast', String(cameraSettings.contrast),
+        '--saturation', String(cameraSettings.saturation),
+        '--sharpness', String(cameraSettings.sharpness),
+        '--denoise', cameraSettings.denoise,
+        '--exposure', cameraSettings.exposure,
+        '-o', '-',
+      ];
+
+      if (cameraSettings.vflip) args.push('--vflip');
+      if (cameraSettings.hflip) args.push('--hflip');
+    }
 
     const proc = spawn(CAM_CMD, args);
 

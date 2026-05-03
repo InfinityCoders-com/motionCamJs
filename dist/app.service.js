@@ -1,24 +1,58 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
 var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
     var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
     if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
     else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
     return c > 3 && r && Object.defineProperty(target, key, r), r;
 };
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var AppService_1;
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.AppService = void 0;
 const common_1 = require("@nestjs/common");
 const child_process_1 = require("child_process");
+const os = __importStar(require("os"));
 const argv = process.argv.slice(2);
 const arg = (k, d) => {
     const i = argv.indexOf(`--${k}`);
     return i !== -1 ? argv[i + 1] : d;
 };
-const WIDTH = +arg('width', '1280');
-const HEIGHT = +arg('height', '720');
-const FPS = +arg('fps', '30');
-const QUALITY = +arg('quality', '85');
+const WIDTH = +arg('width', '1920');
+const HEIGHT = +arg('height', '1080');
+const FPS = +arg('fps', '15');
+const QUALITY = +arg('quality', '50');
 let cameraSettings = {
     brightness: 0.0,
     contrast: 1.0,
@@ -43,71 +77,111 @@ let AppService = AppService_1 = class AppService {
     detectCmd() {
         for (const c of ['rpicam-vid', 'libcamera-vid']) {
             try {
-                (0, child_process_1.execSync)(`which ${c}`, { stdio: 'ignore' });
+                const cmd = os.platform() === 'win32' ? 'where' : 'which';
+                (0, child_process_1.execSync)(`${cmd} ${c}`, { stdio: 'ignore' });
                 return c;
             }
             catch (_) { }
         }
+        try {
+            (0, child_process_1.execSync)('ffmpeg -version', { stdio: 'ignore' });
+            return 'ffmpeg';
+        }
+        catch (_) { }
         return null;
     }
     parseFrames(chunk, buf, onFrame) {
-        buf = Buffer.concat([buf, chunk]);
-        let s = -1;
-        for (let i = 0; i < buf.length - 1; i++) {
-            if (buf[i] === 0xff && buf[i + 1] === 0xd8)
-                s = i;
-            if (buf[i] === 0xff && buf[i + 1] === 0xd9 && s !== -1) {
-                onFrame(buf.slice(s, i + 2));
-                buf = buf.slice(i + 2);
-                i = -1;
-                s = -1;
+        let data = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        const startTag = Buffer.from([0xff, 0xd8]);
+        const endTag = Buffer.from([0xff, 0xd9]);
+        let startIndex = data.indexOf(startTag);
+        while (startIndex !== -1) {
+            const endIndex = data.indexOf(endTag, startIndex + 2);
+            if (endIndex !== -1) {
+                onFrame(data.slice(startIndex, endIndex + 2));
+                data = data.slice(endIndex + 2);
+                startIndex = data.indexOf(startTag);
+            }
+            else {
+                break;
             }
         }
-        return buf;
+        if (data.length > 5000000) {
+            this.logger.warn('Buffer limit exceeded, clearing to prevent memory leak');
+            data = Buffer.alloc(0);
+        }
+        return data;
     }
     getCameraStream(req, res) {
         const CAM_CMD = this.detectCmd();
         if (!CAM_CMD) {
             this.logger.warn('❌ No camera command found. Sending 503.');
             res.writeHead(503, this.cors());
-            res.end('Camera command (rpicam-vid / libcamera-vid) not found on this system.');
+            res.end('Camera command (rpicam-vid / libcamera-vid / ffmpeg) not found on this system.');
             return;
         }
         this.logger.log(`✅ Starting camera stream using: ${CAM_CMD}`);
         res.writeHead(200, {
             ...this.cors(),
             'Content-Type': 'multipart/x-mixed-replace; boundary=--FRAME',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
+            'Cache-Control': 'no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0',
+            'Pragma': 'no-cache',
+            'Expires': '0',
+            'Connection': 'keep-alive',
         });
-        const args = [
-            '-t', '0',
-            '--codec', 'mjpeg',
-            '--nopreview',
-            '--width', String(WIDTH),
-            '--height', String(HEIGHT),
-            '--framerate', String(FPS),
-            '--quality', String(QUALITY),
-            '--brightness', String(cameraSettings.brightness),
-            '--contrast', String(cameraSettings.contrast),
-            '--saturation', String(cameraSettings.saturation),
-            '--sharpness', String(cameraSettings.sharpness),
-            '--denoise', cameraSettings.denoise,
-            '--exposure', cameraSettings.exposure,
-            '-o', '-',
-        ];
-        if (cameraSettings.vflip)
-            args.push('--vflip');
-        if (cameraSettings.hflip)
-            args.push('--hflip');
+        let args = [];
+        if (CAM_CMD === 'ffmpeg') {
+            const platform = os.platform();
+            let inputArgs = [];
+            if (platform === 'darwin') {
+                inputArgs = ['-f', 'avfoundation', '-pix_fmt', 'uyvy422', '-framerate', '30', '-i', '0'];
+            }
+            else if (platform === 'linux') {
+                inputArgs = ['-f', 'v4l2', '-i', '/dev/video0'];
+            }
+            else if (platform === 'win32') {
+                inputArgs = ['-f', 'dshow', '-i', 'video=Integrated Camera'];
+            }
+            args = [
+                '-loglevel', 'error',
+                ...inputArgs,
+                '-vf', `fps=${FPS},scale=${WIDTH}:${HEIGHT}`,
+                '-c:v', 'mjpeg',
+                '-q:v', '3',
+                '-f', 'image2pipe',
+                '-',
+            ];
+        }
+        else {
+            args = [
+                '-t', '0',
+                '--codec', 'mjpeg',
+                '--nopreview',
+                '--width', String(WIDTH),
+                '--height', String(HEIGHT),
+                '--framerate', String(FPS),
+                '--quality', String(QUALITY),
+                '--brightness', String(cameraSettings.brightness),
+                '--contrast', String(cameraSettings.contrast),
+                '--saturation', String(cameraSettings.saturation),
+                '--sharpness', String(cameraSettings.sharpness),
+                '--denoise', cameraSettings.denoise,
+                '--exposure', cameraSettings.exposure,
+                '-o', '-',
+            ];
+            if (cameraSettings.vflip)
+                args.push('--vflip');
+            if (cameraSettings.hflip)
+                args.push('--hflip');
+        }
         const proc = (0, child_process_1.spawn)(CAM_CMD, args);
         let buf = Buffer.alloc(0);
         proc.stdout.on('data', (chunk) => {
             buf = this.parseFrames(chunk, buf, (frame) => {
                 try {
-                    res.write(`--FRAME\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
-                    res.write(frame);
-                    res.write('\r\n');
+                    const header = Buffer.from(`--FRAME\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
+                    const footer = Buffer.from('\r\n');
+                    res.write(Buffer.concat([header, frame, footer]));
                 }
                 catch (err) {
                     this.logger.error('Stream write error', err);
